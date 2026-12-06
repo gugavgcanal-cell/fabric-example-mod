@@ -17,8 +17,7 @@
 	"entrypoints": {
 		"main": [
     "com.example.ExampleMod",
-    "com.exemplo.revolve.TerragenMod",
-    "com.exemplo.revolve.SpikeMod"
+    "com.exemplo.revolve.ToolsMod"
 		],
 		"client": [
 			"com.example.client.ExampleModClient"
