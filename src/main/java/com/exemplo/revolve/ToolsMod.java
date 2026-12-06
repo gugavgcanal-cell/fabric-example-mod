@@ -76,6 +76,7 @@ public class ToolsMod implements ModInitializer {
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
             registerTerragen(dispatcher);
             registerSpike(dispatcher);
+            registerRandomAngleLiterals(dispatcher);
         });
         // Depois que o servidor sobe, o WorldEdit já registrou os comandos dele:
         // aí encaixamos o -ra no //paste e no //brush clipboard.
@@ -662,6 +663,33 @@ public class ToolsMod implements ModInitializer {
     //  3) -ra no //paste e no //brush clipboard
     // =====================================================================
 
+    /**
+     * Caminho principal: adiciona NOVOS nós de comando ao lado dos do WorldEdit
+     * (mesmo método que o //brush spike usa), sem trocar nada que já existe.
+     *
+     *  - //paste -ra [outras opções]            (o -ra vem logo depois do //paste)
+     *  - //brush clipboard -ra [outras opções]  (também vale //brush copy e //br)
+     */
+    private void registerRandomAngleLiterals(CommandDispatcher<CommandSourceStack> dispatcher) {
+        RandomAngleCommand paste = new RandomAngleCommand(null, false);
+        dispatcher.register(Commands.literal("/paste")
+                .then(Commands.literal("-ra")
+                        .executes(paste)
+                        .then(Commands.argument("rest", StringArgumentType.greedyString())
+                                .executes(paste))));
+
+        RandomAngleCommand brush = new RandomAngleCommand(null, true);
+        for (String name : List.of("brush", "br", "/brush", "/br")) {
+            for (String sub : List.of("clipboard", "copy")) {
+                dispatcher.register(Commands.literal(name)
+                        .then(Commands.literal(sub)
+                                .executes(brush)
+                                .then(Commands.argument("args", StringArgumentType.greedyString())
+                                        .executes(brush))));
+            }
+        }
+    }
+
     private void installRandomAngleHooks(MinecraftServer server) {
         CommandDispatcher<CommandSourceStack> dispatcher = server.getCommands().getDispatcher();
         hook(dispatcher, "/paste", false);
@@ -694,6 +722,7 @@ public class ToolsMod implements ModInitializer {
         dispatcher.register(Commands.literal(name)
                 .then(Commands.argument("args", StringArgumentType.greedyString())
                         .executes(new RandomAngleCommand(original, brush))));
+        LOGGER.info("[Revolve] -ra instalado em {}", name);
     }
 
     private static final class RandomAngleCommand implements Command<CommandSourceStack> {
@@ -723,10 +752,10 @@ public class ToolsMod implements ModInitializer {
 
             // Sem -ra (ou brush que não é clipboard): comportamento normal do WorldEdit
             if (!hasRa || (brush && !isClipboardBrush)) {
-                return original.run(ctx);
+                return forward(ctx);
             }
             if (!(ctx.getSource().getEntity() instanceof ServerPlayer sp)) {
-                return original.run(ctx);
+                return forward(ctx);
             }
 
             Player actor = FabricAdapter.get().fromNativePlayer(sp);
@@ -736,6 +765,20 @@ public class ToolsMod implements ModInitializer {
             return brush
                     ? runBrush(sp, actor, session, cleaned)
                     : runPaste(sp, actor, session, cleaned);
+        }
+
+        /** Repassa o comando ao WorldEdit exatamente como ele mesmo faria. */
+        private int forward(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+            if (original != null) {
+                return original.run(ctx);
+            }
+            if (ctx.getSource().getEntity() instanceof ServerPlayer sp) {
+                Player actor = FabricAdapter.get().fromNativePlayer(sp);
+                WorldEdit.getInstance().getEventBus().post(
+                        new CommandEvent(actor, "/" + ctx.getInput()));
+                return 1;
+            }
+            return 0;
         }
 
         private int runPaste(ServerPlayer sp, Player actor, LocalSession session, String cleaned) {
