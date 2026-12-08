@@ -66,6 +66,7 @@ import java.util.concurrent.ThreadLocalRandom;
  *                  respeita //gmask e o //undo do WorldEdit.
  *  2) //brush spike - espinho apontado para o jogador, com -m (máscara) e -n (curvas).
  *  3) //paste -ra e //brush clipboard -ra - colam com rotação aleatória.
+ *  4) //brush cliff (montanha embaixo de um objeto) e //brush pad (terraplanagem).
  */
 public class ToolsMod implements ModInitializer {
 
@@ -77,6 +78,7 @@ public class ToolsMod implements ModInitializer {
             registerTerragen(dispatcher);
             registerSpike(dispatcher);
             registerRandomAngleLiterals(dispatcher);
+            registerTerrainBrushes(dispatcher);
         });
         // Depois que o servidor sobe, o WorldEdit já registrou os comandos dele:
         // aí encaixamos o -ra no //paste e no //brush clipboard.
@@ -860,6 +862,443 @@ public class ToolsMod implements ModInitializer {
                 delegate.build(es, position, pattern, size);
             } finally {
                 holder.setTransform(base);
+            }
+        }
+    }
+
+    // =====================================================================
+    //  4) //brush cliff e //brush pad (terreno)
+    // =====================================================================
+
+    private static final int CLIFF_MAX_WIDTH = 100;
+    private static final double CLIFF_STEEPNESS = 1.5;
+    private static final int CLIFF_MAX_DEPTH = 320;
+    private static final int TERRAIN_MAX_BLOCKS = 1_000_000;
+    private static final int PAD_MAX_SIZE = 64;
+    private static final int PAD_MAX_SMOOTH = 16;
+    private static final int PAD_DEFAULT_SMOOTH = 4;
+    private static final int PAD_REACH = 48;
+
+    private record Op(int x, int y, int z, BlockState state) {}
+
+    private void registerTerrainBrushes(CommandDispatcher<CommandSourceStack> dispatcher) {
+        for (String name : List.of("brush", "br", "/brush", "/br")) {
+            dispatcher.register(Commands.literal(name)
+                    .then(Commands.literal("cliff")
+                            .executes(ctx -> cliffUsage(ctx.getSource()))
+                            .then(Commands.argument("args", StringArgumentType.greedyString())
+                                    .executes(ctx -> cliff(ctx.getSource(),
+                                            StringArgumentType.getString(ctx, "args")))))
+                    .then(Commands.literal("pad")
+                            .executes(ctx -> padUsage(ctx.getSource()))
+                            .then(Commands.argument("args", StringArgumentType.greedyString())
+                                    .executes(ctx -> pad(ctx.getSource(),
+                                            StringArgumentType.getString(ctx, "args"))))));
+        }
+    }
+
+    private static Mask parseMask(String input, Player actor, World world, LocalSession session)
+            throws InputParseException {
+        ParserContext pc = new ParserContext();
+        pc.setActor(actor);
+        pc.setWorld(world);
+        pc.setSession(session);
+        pc.setExtent(world);
+        return WorldEdit.getInstance().getMaskFactory().parseFromInput(input, pc);
+    }
+
+    private static int bindBrush(ServerPlayer sp, Player actor, LocalSession session,
+                                 Brush brush, Mask mask, String tag, String info) {
+        try {
+            BrushTool tool = session.forceBrush(
+                    actor.getItemInHand(HandSide.MAIN_HAND).getType(),
+                    brush,
+                    "worldedit.brush.sphere");
+            tool.setFill(BlockTypes.STONE.getDefaultState());
+            tool.setSize(1);
+            if (mask != null) {
+                tool.setMask(mask);
+            }
+        } catch (WorldEditException e) {
+            return err(sp, tag, "Não foi possível ligar o brush a este item: " + e.getMessage());
+        }
+        msg(sp, tag, info + (mask != null ? ", com máscara" : "")
+                + ". Clique com o botão direito num bloco. Para remover: //none");
+        return 1;
+    }
+
+    private static boolean isAirAt(EditSession es, int x, int y, int z) {
+        return es.getBlock(BlockVector3.at(x, y, z)).getBlockType().getMaterial().isAir();
+    }
+
+    /** Blocos de superfície que, no miolo do terreno, viram terra. */
+    private static boolean isGrassLike(BlockState s) {
+        String id = s.getBlockType().id();
+        return id.equals("minecraft:grass_block") || id.equals("minecraft:podzol")
+                || id.equals("minecraft:mycelium") || id.equals("minecraft:dirt_path")
+                || id.equals("minecraft:farmland");
+    }
+
+    /** Chão de verdade: sólido, que não seja líquido, folha, tronco etc. */
+    private static boolean isGround(BlockState s) {
+        var m = s.getBlockType().getMaterial();
+        if (m.isAir() || m.isLiquid() || !m.isMovementBlocker()) return false;
+        String id = s.getBlockType().id();
+        return !(id.endsWith("_leaves") || id.endsWith("_log") || id.endsWith("_wood")
+                || id.endsWith("_stem") || id.endsWith("_hyphae"));
+    }
+
+    private static void applyOps(EditSession es, List<Op> ops) throws MaxChangedBlocksException {
+        for (Op o : ops) {
+            es.setBlock(BlockVector3.at(o.x(), o.y(), o.z()), o.state());
+        }
+    }
+
+    // ----- cliff -----
+
+    private int cliffUsage(CommandSourceStack src) throws CommandSyntaxException {
+        ServerPlayer sp = src.getPlayerOrException();
+        msg(sp, "Cliff", "Uso: //brush cliff <largura> [-m máscara]");
+        msg(sp, "Cliff", "Exemplo: //brush cliff 20");
+        msg(sp, "Cliff", "Mire num objeto no alto e clique: nasce uma montanha embaixo dele, com os blocos do chão.");
+        return 1;
+    }
+
+    private int cliff(CommandSourceStack src, String rawArgs) throws CommandSyntaxException {
+        ServerPlayer sp = src.getPlayerOrException();
+        Player actor = FabricAdapter.get().fromNativePlayer(sp);
+        World world = FabricAdapter.get().fromNativeWorld(src.getLevel());
+
+        if (!actor.hasPermission("worldedit.brush.sphere")) {
+            return err(sp, "Cliff", "Você não tem permissão para usar brushes do WorldEdit.");
+        }
+
+        String[] t = rawArgs.trim().split("\\s+");
+        int width;
+        try {
+            width = Integer.parseInt(t[0]);
+        } catch (NumberFormatException e) {
+            return err(sp, "Cliff", "A largura precisa ser um número. Exemplo: //brush cliff 20");
+        }
+        if (width < 2 || width > CLIFF_MAX_WIDTH) {
+            return err(sp, "Cliff", "A largura deve estar entre 2 e " + CLIFF_MAX_WIDTH + ".");
+        }
+
+        String maskInput = null;
+        for (int i = 1; i < t.length; i++) {
+            if (t[i].equals("-m")) {
+                if (i + 1 >= t.length) {
+                    return err(sp, "Cliff", "Faltou a máscara depois de -m.");
+                }
+                maskInput = t[++i];
+            } else {
+                return err(sp, "Cliff", "Opção desconhecida: " + t[i] + " (use apenas -m)");
+            }
+        }
+
+        LocalSession session = WorldEdit.getInstance().getSessionManager().get(actor);
+        Mask mask = null;
+        try {
+            if (maskInput != null) {
+                mask = parseMask(maskInput, actor, world, session);
+            }
+        } catch (InputParseException e) {
+            return err(sp, "Cliff", "Máscara inválida: " + e.getMessage());
+        }
+
+        return bindBrush(sp, actor, session,
+                new CliffBrush(src.getServer(), sp.getUUID(), width), mask, "Cliff",
+                "Brush cliff ligado ao item na sua mão: largura " + width);
+    }
+
+    private static final class CliffBrush implements Brush {
+        private final MinecraftServer server;
+        private final UUID playerId;
+        private final int width;
+
+        CliffBrush(MinecraftServer server, UUID playerId, int width) {
+            this.server = server;
+            this.playerId = playerId;
+            this.width = width;
+        }
+
+        @Override
+        public void build(EditSession es, BlockVector3 position, Pattern pattern, double size)
+                throws MaxChangedBlocksException {
+            ServerPlayer sp = server.getPlayerList().getPlayer(playerId);
+            if (sp == null) return;
+
+            // A montanha começa logo abaixo do bloco mirado
+            int topY = position.y() - 1;
+            double cx = position.x() + 0.5;
+            double cz = position.z() + 0.5;
+            double maxR = width / 2.0;
+            double topR = Math.min(maxR, Math.max(1.0, width * 0.12));
+            int minWorldY = es.getMinimumPoint().y();
+
+            int x0 = (int) Math.floor(cx - maxR);
+            int x1 = (int) Math.ceil(cx + maxR);
+            int z0 = (int) Math.floor(cz - maxR);
+            int z1 = (int) Math.ceil(cz + maxR);
+
+            BlockState dirt = BlockTypes.DIRT.getDefaultState();
+            List<Op> ops = new ArrayList<>();
+
+            for (int x = x0; x <= x1; x++) {
+                for (int z = z0; z <= z1; z++) {
+                    double d = Math.hypot(x + 0.5 - cx, z + 0.5 - cz);
+                    if (d > maxR) continue;
+
+                    // Altura onde esta coluna começa: topo estreito, depois cai no declive fixo
+                    int startY = d <= topR ? topY
+                            : topY - (int) Math.floor((d - topR) * CLIFF_STEEPNESS);
+                    if (startY < minWorldY) continue;
+
+                    // Desce pelo ar até achar o chão
+                    int limit = Math.max(minWorldY, startY - CLIFF_MAX_DEPTH);
+                    int y = startY;
+                    while (y >= limit && isAirAt(es, x, y, z)) {
+                        y--;
+                    }
+                    if (y == startY || y < limit) continue; // já há terreno mais alto, ou não há chão
+
+                    BlockState ground = es.getBlock(BlockVector3.at(x, y, z));
+                    if (ground.getBlockType().getMaterial().isLiquid()) continue;
+
+                    BlockState body = isGrassLike(ground) ? dirt : ground;
+                    for (int yy = y + 1; yy <= startY; yy++) {
+                        ops.add(new Op(x, yy, z, yy == startY ? ground : body));
+                    }
+                    if (ops.size() > TERRAIN_MAX_BLOCKS) {
+                        err(sp, "Cliff", "Cliff grande demais. Reduza a largura. Nada foi alterado.");
+                        return;
+                    }
+                }
+            }
+
+            if (ops.isEmpty()) {
+                msg(sp, "Cliff", "Nada para preencher aqui (já há terreno, ou não há chão embaixo).");
+                return;
+            }
+            applyOps(es, ops);
+            msg(sp, "Cliff", ops.size() + " blocos colocados.");
+        }
+    }
+
+    // ----- pad (terraplanagem) -----
+
+    private int padUsage(CommandSourceStack src) throws CommandSyntaxException {
+        ServerPlayer sp = src.getPlayerOrException();
+        msg(sp, "Pad", "Uso: //brush pad <largura> [comprimento] [-s suavização] [-m máscara]");
+        msg(sp, "Pad", "Exemplo: //brush pad 12 16 -s 5   (lote de 12x16, borda suave de 5 blocos)");
+        msg(sp, "Pad", "Só a largura faz um lote redondo. Com o comprimento, vira retângulo na direção em que você olha.");
+        msg(sp, "Pad", "O bloco que você mira define o nível do lote.");
+        return 1;
+    }
+
+    private int pad(CommandSourceStack src, String rawArgs) throws CommandSyntaxException {
+        ServerPlayer sp = src.getPlayerOrException();
+        Player actor = FabricAdapter.get().fromNativePlayer(sp);
+        World world = FabricAdapter.get().fromNativeWorld(src.getLevel());
+
+        if (!actor.hasPermission("worldedit.brush.sphere")) {
+            return err(sp, "Pad", "Você não tem permissão para usar brushes do WorldEdit.");
+        }
+
+        String[] t = rawArgs.trim().split("\\s+");
+        int width;
+        try {
+            width = Integer.parseInt(t[0]);
+        } catch (NumberFormatException e) {
+            return err(sp, "Pad", "A largura precisa ser um número. Exemplo: //brush pad 12 16");
+        }
+        int length = 0;
+        int next = 1;
+        if (t.length > 1 && !t[1].startsWith("-")) {
+            try {
+                length = Integer.parseInt(t[1]);
+            } catch (NumberFormatException e) {
+                return err(sp, "Pad", "O comprimento precisa ser um número.");
+            }
+            next = 2;
+        }
+        if (width < 1 || width > PAD_MAX_SIZE || (next == 2 && (length < 1 || length > PAD_MAX_SIZE))) {
+            return err(sp, "Pad", "Largura e comprimento devem estar entre 1 e " + PAD_MAX_SIZE + ".");
+        }
+
+        int smooth = PAD_DEFAULT_SMOOTH;
+        String maskInput = null;
+        for (int i = next; i < t.length; i++) {
+            switch (t[i]) {
+                case "-s" -> {
+                    if (i + 1 >= t.length || !isNumber(t[i + 1])) {
+                        return err(sp, "Pad", "Faltou o número depois de -s.");
+                    }
+                    smooth = (int) Double.parseDouble(t[++i]);
+                    if (smooth < 0 || smooth > PAD_MAX_SMOOTH) {
+                        return err(sp, "Pad", "A suavização deve estar entre 0 e " + PAD_MAX_SMOOTH + ".");
+                    }
+                }
+                case "-m" -> {
+                    if (i + 1 >= t.length) {
+                        return err(sp, "Pad", "Faltou a máscara depois de -m.");
+                    }
+                    maskInput = t[++i];
+                }
+                default -> {
+                    return err(sp, "Pad", "Opção desconhecida: " + t[i] + " (use -s ou -m)");
+                }
+            }
+        }
+
+        LocalSession session = WorldEdit.getInstance().getSessionManager().get(actor);
+        Mask mask = null;
+        try {
+            if (maskInput != null) {
+                mask = parseMask(maskInput, actor, world, session);
+            }
+        } catch (InputParseException e) {
+            return err(sp, "Pad", "Máscara inválida: " + e.getMessage());
+        }
+
+        String shape = length > 0 ? width + "x" + length : "redondo de " + width;
+        return bindBrush(sp, actor, session,
+                new PadBrush(src.getServer(), sp.getUUID(), width, length, smooth), mask, "Pad",
+                "Brush pad ligado ao item na sua mão: lote " + shape + ", borda suave " + smooth);
+    }
+
+    private static final class PadBrush implements Brush {
+        private final MinecraftServer server;
+        private final UUID playerId;
+        private final int width;
+        private final int length; // 0 = lote redondo
+        private final int smooth;
+
+        PadBrush(MinecraftServer server, UUID playerId, int width, int length, int smooth) {
+            this.server = server;
+            this.playerId = playerId;
+            this.width = width;
+            this.length = length;
+            this.smooth = smooth;
+        }
+
+        @Override
+        public void build(EditSession es, BlockVector3 position, Pattern pattern, double size)
+                throws MaxChangedBlocksException {
+            ServerPlayer sp = server.getPlayerList().getPlayer(playerId);
+            if (sp == null) return;
+
+            boolean rect = length > 0;
+
+            // Direção em que o jogador olha, encaixada nos eixos do mundo (norte/sul/leste/oeste)
+            int q = Math.floorMod((int) Math.round(sp.getYRot() / 90.0), 4);
+            int fx = q == 1 ? -1 : (q == 3 ? 1 : 0);
+            int fz = q == 0 ? 1 : (q == 2 ? -1 : 0);
+            int rx = -fz;
+            int rz = fx;
+
+            double halfW = width / 2.0;
+            double halfL = length / 2.0;
+            double cx = position.x() + 0.5;
+            double cz = position.z() + 0.5;
+
+            int level = position.y(); // o bloco mirado é a superfície do lote
+            int minWorldY = es.getMinimumPoint().y();
+            int maxWorldY = es.getMaximumPoint().y();
+            int top = Math.min(level + PAD_REACH, maxWorldY);
+            int bottom = Math.max(level - PAD_REACH, minWorldY);
+
+            double extent = rect ? Math.max(halfW, halfL) : halfW;
+            int reach = (int) Math.ceil(extent + smooth) + 1;
+
+            BlockState dirt = BlockTypes.DIRT.getDefaultState();
+            BlockState air = BlockTypes.AIR.getDefaultState();
+            List<Op> ops = new ArrayList<>();
+            int ignored = 0;
+
+            for (int x = (int) Math.floor(cx) - reach; x <= (int) Math.floor(cx) + reach; x++) {
+                for (int z = (int) Math.floor(cz) - reach; z <= (int) Math.floor(cz) + reach; z++) {
+                    double dx = x + 0.5 - cx;
+                    double dz = z + 0.5 - cz;
+
+                    // Distância até a borda do lote (0 = dentro do lote)
+                    double dist;
+                    if (rect) {
+                        double along = dx * fx + dz * fz;
+                        double across = dx * rx + dz * rz;
+                        double ox = Math.max(Math.abs(across) - halfW, 0);
+                        double oz = Math.max(Math.abs(along) - halfL, 0);
+                        dist = Math.hypot(ox, oz);
+                    } else {
+                        dist = Math.max(0, Math.hypot(dx, dz) - halfW);
+                    }
+                    if (dist > smooth) continue;
+
+                    // Altura natural do chão nesta coluna
+                    int h = Integer.MIN_VALUE;
+                    for (int y = top; y >= bottom; y--) {
+                        if (isGround(es.getBlock(BlockVector3.at(x, y, z)))) {
+                            h = y;
+                            break;
+                        }
+                    }
+                    if (h == Integer.MIN_VALUE || h >= top) {
+                        ignored++;
+                        continue;
+                    }
+
+                    // Altura final: o nível dentro do lote, e uma rampa suave na borda
+                    int target;
+                    if (dist <= 0) {
+                        target = level;
+                    } else {
+                        double s = dist / smooth;
+                        s = s * s * (3 - 2 * s);
+                        target = (int) Math.round(level + (h - level) * s);
+                    }
+                    target = Math.max(bottom, Math.min(top - 1, target));
+
+                    BlockState surface = es.getBlock(BlockVector3.at(x, h, z));
+                    BlockState body = isGrassLike(surface) ? dirt : surface;
+
+                    if (target > h) {
+                        // aterro
+                        for (int y = h + 1; y <= target; y++) {
+                            ops.add(new Op(x, y, z, y == target ? surface : body));
+                        }
+                    } else if (target < h) {
+                        // corte
+                        for (int y = target + 1; y <= h; y++) {
+                            ops.add(new Op(x, y, z, air));
+                        }
+                        if (isGrassLike(surface)) {
+                            ops.add(new Op(x, target, z, surface));
+                        }
+                    }
+
+                    // Limpa o que sobrar acima (árvores, folhas, plantas)
+                    for (int y = Math.max(target, h) + 1; y <= top; y++) {
+                        if (!isAirAt(es, x, y, z)) {
+                            ops.add(new Op(x, y, z, air));
+                        }
+                    }
+
+                    if (ops.size() > TERRAIN_MAX_BLOCKS) {
+                        err(sp, "Pad", "Lote grande demais para este terreno. Reduza o tamanho. Nada foi alterado.");
+                        return;
+                    }
+                }
+            }
+
+            if (ops.isEmpty()) {
+                msg(sp, "Pad", "O terreno aqui já está no nível do lote.");
+            } else {
+                applyOps(es, ops);
+                msg(sp, "Pad", ops.size() + " blocos alterados.");
+            }
+            if (ignored > 0) {
+                err(sp, "Pad", ignored + " colunas foram ignoradas (terreno a mais de "
+                        + PAD_REACH + " blocos de diferença do nível). Escolha um ponto mais central.");
             }
         }
     }
