@@ -26,6 +26,24 @@ import com.sk89q.worldedit.event.platform.CommandEvent;
 import com.sk89q.worldedit.extension.input.InputParseException;
 import com.sk89q.worldedit.extension.input.ParserContext;
 import com.sk89q.worldedit.fabric.FabricAdapter;
+import com.sk89q.worldedit.extent.clipboard.BlockArrayClipboard;
+import com.sk89q.worldedit.extent.clipboard.Clipboard;
+import com.sk89q.worldedit.extent.transform.BlockTransformExtent;
+import com.sk89q.worldedit.math.Vector3;
+import com.sk89q.worldedit.regions.CuboidRegion;
+import com.sk89q.worldedit.util.eventbus.EventHandler;
+import com.sk89q.worldedit.util.eventbus.Subscribe;
+import com.sk89q.worldedit.world.block.BaseBlock;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.item.Item;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import com.sk89q.worldedit.function.mask.Mask;
 import com.sk89q.worldedit.function.pattern.Pattern;
 import com.sk89q.worldedit.math.BlockVector3;
@@ -67,6 +85,9 @@ import java.util.concurrent.ThreadLocalRandom;
  *  2) //brush spike - espinho apontado para o jogador, com -m (máscara) e -n (curvas).
  *  3) //paste -ra e //brush clipboard -ra - colam com rotação aleatória.
  *  4) //brush cliff (montanha embaixo de um objeto) e //brush pad (terraplanagem).
+ *  5) //brush sweep - repete o clipboard ao longo de uma curva.
+ *  6) //brush fold - dobras (cristas e vales) em montanhas.
+ *  + //rotate com ângulos quebrados sem buracos; //brush clipboard cola pela origem do //copy.
  */
 public class ToolsMod implements ModInitializer {
 
@@ -79,7 +100,10 @@ public class ToolsMod implements ModInitializer {
             registerSpike(dispatcher);
             registerRandomAngleLiterals(dispatcher);
             registerTerrainBrushes(dispatcher);
+            registerSweep(dispatcher);
+            registerFold(dispatcher);
         });
+        ServerTickEvents.END_SERVER_TICK.register(this::tickSweep);
         // Depois que o servidor sobe, o WorldEdit já registrou os comandos dele:
         // aí encaixamos o -ra no //paste e no //brush clipboard.
         ServerLifecycleEvents.SERVER_STARTED.register(this::installRandomAngleHooks);
@@ -693,6 +717,11 @@ public class ToolsMod implements ModInitializer {
     }
 
     private void installRandomAngleHooks(MinecraftServer server) {
+        serverRef = server;
+        if (!eventsRegistered) {
+            WorldEdit.getInstance().getEventBus().register(new ClipboardEvents());
+            eventsRegistered = true;
+        }
         CommandDispatcher<CommandSourceStack> dispatcher = server.getCommands().getDispatcher();
         hook(dispatcher, "/paste", false);
         for (String name : List.of("brush", "br", "/brush", "/br")) {
@@ -741,10 +770,13 @@ public class ToolsMod implements ModInitializer {
             String[] tok = ctx.getInput().trim().split("\\s+");
 
             boolean hasRa = false;
+            boolean center = false;
             List<String> rest = new ArrayList<>();
             for (int i = 0; i < tok.length; i++) {
                 if (i > 0 && tok[i].equals("-ra")) {
                     hasRa = true;
+                } else if (brush && i > 0 && tok[i].equals("-c")) {
+                    center = true;
                 } else {
                     rest.add(tok[i]);
                 }
@@ -752,8 +784,8 @@ public class ToolsMod implements ModInitializer {
             boolean isClipboardBrush = tok.length > 1
                     && (tok[1].equals("clipboard") || tok[1].equals("copy"));
 
-            // Sem -ra (ou brush que não é clipboard): comportamento normal do WorldEdit
-            if (!hasRa || (brush && !isClipboardBrush)) {
+            // Brush que não é clipboard, ou //paste sem -ra: comportamento normal do WorldEdit
+            if (brush ? !isClipboardBrush : !hasRa) {
                 return forward(ctx);
             }
             if (!(ctx.getSource().getEntity() instanceof ServerPlayer sp)) {
@@ -762,11 +794,25 @@ public class ToolsMod implements ModInitializer {
 
             Player actor = FabricAdapter.get().fromNativePlayer(sp);
             LocalSession session = WorldEdit.getInstance().getSessionManager().get(actor);
-            String cleaned = "/" + String.join(" ", rest);
 
-            return brush
-                    ? runBrush(sp, actor, session, cleaned)
-                    : runPaste(sp, actor, session, cleaned);
+            if (brush) {
+                // Por padrão o clipboard brush cola pela posição do //copy (como o -o do WorldEdit)
+                if (!center && !hasOriginFlag(rest)) {
+                    rest.add("-o");
+                }
+                return runBrush(sp, actor, session, "/" + String.join(" ", rest), hasRa, !center);
+            }
+            return runPaste(sp, actor, session, "/" + String.join(" ", rest));
+        }
+
+        private static boolean hasOriginFlag(List<String> tokens) {
+            for (int i = 2; i < tokens.size(); i++) {
+                String t = tokens.get(i);
+                if (t.length() > 1 && t.startsWith("-") && !t.equals("-m") && t.indexOf('o') >= 1) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /** Repassa o comando ao WorldEdit exatamente como ele mesmo faria. */
@@ -797,19 +843,29 @@ public class ToolsMod implements ModInitializer {
             }
 
             double angle = ThreadLocalRandom.current().nextDouble() * 360.0;
-            Transform original = holder.getTransform();
-            holder.setTransform(original.combine(new AffineTransform().rotateY(angle)));
+            ClipboardHolder rotated;
+            try {
+                // Gira o clipboard de verdade (sem buracos) e cola o resultado
+                rotated = bake(holder.getClipboard(),
+                        holder.getTransform().combine(new AffineTransform().rotateY(angle)));
+            } catch (IllegalArgumentException | WorldEditException e) {
+                err(sp, "Paste", "Não foi possível girar o clipboard: " + e.getMessage());
+                return 0;
+            }
+
+            session.setClipboard(rotated);
             try {
                 // Executa o //paste normal do WorldEdit (todas as outras opções funcionam)
                 WorldEdit.getInstance().getEventBus().post(new CommandEvent(actor, cleaned));
             } finally {
-                holder.setTransform(original);
+                session.setClipboard(holder);
             }
             msg(sp, "Paste", "Colado com rotação aleatória de " + Math.round(angle) + "°.");
             return 1;
         }
 
-        private int runBrush(ServerPlayer sp, Player actor, LocalSession session, String cleaned) {
+        private int runBrush(ServerPlayer sp, Player actor, LocalSession session, String cleaned,
+                             boolean random, boolean shiftUp) {
             var itemType = actor.getItemInHand(HandSide.MAIN_HAND).getType();
             Tool before = session.getTool(itemType);
             Brush beforeBrush = before instanceof BrushTool bt ? bt.getBrush() : null;
@@ -828,40 +884,273 @@ public class ToolsMod implements ModInitializer {
             }
 
             try {
-                Field f = ClipboardBrush.class.getDeclaredField("holder");
-                f.setAccessible(true);
-                ClipboardHolder holder = (ClipboardHolder) f.get(clipboardBrush);
-                tool.setBrush(new RandomAngleClipboardBrush(clipboardBrush, holder),
+                tool.setBrush(OriginClipboardBrush.from(clipboardBrush, random, shiftUp),
                         "worldedit.brush.clipboard");
-                msg(sp, "Paste", "Clipboard brush com rotação aleatória a cada clique.");
+                msg(sp, "Paste", "Clipboard brush pronto: cola pela posição do //copy"
+                        + (random ? ", com rotação aleatória a cada clique" : "") + ".");
                 return 1;
             } catch (ReflectiveOperationException | ClassCastException e) {
-                LOGGER.error("[Revolve] Não foi possível ativar -ra no clipboard brush", e);
-                err(sp, "Paste", "Não foi possível ativar o -ra neste brush (veja o log).");
+                LOGGER.error("[Revolve] Não foi possível ajustar o clipboard brush", e);
+                err(sp, "Paste", "Não foi possível ajustar este brush (veja o log).");
                 return 0;
             }
         }
     }
 
-    private static final class RandomAngleClipboardBrush implements Brush {
+    /**
+     * Envolve o clipboard brush do WorldEdit para (1) apoiar a origem do //copy no bloco
+     * logo acima do que você mira e (2) girar o clipboard de verdade, sem buracos, quando
+     * o -ra é usado.
+     */
+    private static final class OriginClipboardBrush implements Brush {
         private final ClipboardBrush delegate;
         private final ClipboardHolder holder;
+        private final boolean ignoreAir;
+        private final boolean ignoreVoid;
+        private final boolean usingOrigin;
+        private final boolean entities;
+        private final boolean biomes;
+        private final Mask sourceMask;
+        private final boolean random;
+        private final boolean shiftUp;
 
-        RandomAngleClipboardBrush(ClipboardBrush delegate, ClipboardHolder holder) {
+        private OriginClipboardBrush(ClipboardBrush delegate, ClipboardHolder holder,
+                                     boolean ignoreAir, boolean ignoreVoid, boolean usingOrigin,
+                                     boolean entities, boolean biomes, Mask sourceMask,
+                                     boolean random, boolean shiftUp) {
             this.delegate = delegate;
             this.holder = holder;
+            this.ignoreAir = ignoreAir;
+            this.ignoreVoid = ignoreVoid;
+            this.usingOrigin = usingOrigin;
+            this.entities = entities;
+            this.biomes = biomes;
+            this.sourceMask = sourceMask;
+            this.random = random;
+            this.shiftUp = shiftUp;
+        }
+
+        static OriginClipboardBrush from(ClipboardBrush cb, boolean random, boolean shiftUp)
+                throws ReflectiveOperationException {
+            return new OriginClipboardBrush(cb,
+                    (ClipboardHolder) field(cb, "holder"),
+                    (boolean) field(cb, "ignoreAirBlocks"),
+                    (boolean) field(cb, "ignoreStructureVoidBlocks"),
+                    (boolean) field(cb, "usingOrigin"),
+                    (boolean) field(cb, "pasteEntities"),
+                    (boolean) field(cb, "pasteBiomes"),
+                    (Mask) field(cb, "sourceMask"),
+                    random, shiftUp);
+        }
+
+        private static Object field(Object target, String name) throws ReflectiveOperationException {
+            Field f = ClipboardBrush.class.getDeclaredField(name);
+            f.setAccessible(true);
+            return f.get(target);
         }
 
         @Override
         public void build(EditSession es, BlockVector3 position, Pattern pattern, double size)
                 throws MaxChangedBlocksException {
-            Transform base = holder.getTransform();
+            BlockVector3 pos = shiftUp ? position.add(0, 1, 0) : position;
+            if (!random) {
+                delegate.build(es, pos, pattern, size);
+                return;
+            }
             double angle = ThreadLocalRandom.current().nextDouble() * 360.0;
-            holder.setTransform(base.combine(new AffineTransform().rotateY(angle)));
+            ClipboardHolder rotated;
             try {
-                delegate.build(es, position, pattern, size);
-            } finally {
-                holder.setTransform(base);
+                rotated = bake(holder.getClipboard(),
+                        holder.getTransform().combine(new AffineTransform().rotateY(angle)));
+            } catch (IllegalArgumentException | WorldEditException e) {
+                delegate.build(es, pos, pattern, size);
+                return;
+            }
+            new ClipboardBrush(rotated, ignoreAir, ignoreVoid, usingOrigin, entities, biomes, sourceMask)
+                    .build(es, pos, pattern, size);
+        }
+    }
+
+    // ----- Girar o clipboard de verdade (sem buracos) -----
+
+    private static final long BAKE_MAX_VOLUME = 8_000_000L;
+
+    private record Baked(Clipboard source, Transform total, int sourceFacing) {}
+
+    /** Direção "para frente" do perfil (0=sul, 1=oeste, 2=norte, 3=leste) quando o clipboard foi criado. */
+    private static final Map<ClipboardHolder, Integer> FACING =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<ClipboardHolder, Baked> BAKED =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static volatile MinecraftServer serverRef;
+    private static boolean eventsRegistered;
+
+    private static int cardinal(double yaw) {
+        return Math.floorMod((int) Math.round(yaw / 90.0), 4);
+    }
+
+    private static int cardinalFromVector(double x, double z) {
+        if (Math.abs(z) >= Math.abs(x)) {
+            return z >= 0 ? 0 : 2;
+        }
+        return x > 0 ? 3 : 1;
+    }
+
+    private static double[] cardinalVector(int q) {
+        return switch (q) {
+            case 1 -> new double[]{-1, 0};
+            case 2 -> new double[]{0, -1};
+            case 3 -> new double[]{1, 0};
+            default -> new double[]{0, 1};
+        };
+    }
+
+    private static int rotateCardinal(int q, Transform t) {
+        double[] f = cardinalVector(q);
+        Vector3 r = t.apply(Vector3.at(f[0], 0, f[1])).subtract(t.apply(Vector3.ZERO));
+        return cardinalFromVector(r.x(), r.z());
+    }
+
+    private static boolean nearInt(double v) {
+        return Math.abs(v - Math.rint(v)) < 1.0E-4;
+    }
+
+    /** true se a transformação só tem giros de 90° (o WorldEdit já trata esses bem). */
+    private static boolean isQuarterTurns(Transform t) {
+        Vector3 o = t.apply(Vector3.ZERO);
+        for (Vector3 v : new Vector3[]{Vector3.UNIT_X, Vector3.UNIT_Y, Vector3.UNIT_Z}) {
+            Vector3 r = t.apply(v).subtract(o);
+            if (!nearInt(r.x()) || !nearInt(r.y()) || !nearInt(r.z())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Gira o clipboard por amostragem inversa: para cada bloco do resultado, procura de qual
+     * bloco original ele veio. Assim não sobram buracos em ângulos como 45°.
+     */
+    private static ClipboardHolder bake(Clipboard src, Transform total) throws WorldEditException {
+        Region sr = src.getRegion();
+        BlockVector3 origin = src.getOrigin();
+        BlockVector3 smin = sr.getMinimumPoint();
+        BlockVector3 smax = sr.getMaximumPoint();
+
+        double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE, minZ = Double.MAX_VALUE;
+        double maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE, maxZ = -Double.MAX_VALUE;
+        for (int i = 0; i < 8; i++) {
+            double cx = ((i & 1) == 0 ? smin.x() - 0.5 : smax.x() + 0.5) - origin.x();
+            double cy = ((i & 2) == 0 ? smin.y() - 0.5 : smax.y() + 0.5) - origin.y();
+            double cz = ((i & 4) == 0 ? smin.z() - 0.5 : smax.z() + 0.5) - origin.z();
+            Vector3 r = total.apply(Vector3.at(cx, cy, cz));
+            minX = Math.min(minX, r.x());
+            minY = Math.min(minY, r.y());
+            minZ = Math.min(minZ, r.z());
+            maxX = Math.max(maxX, r.x());
+            maxY = Math.max(maxY, r.y());
+            maxZ = Math.max(maxZ, r.z());
+        }
+        BlockVector3 dmin = BlockVector3.at((int) Math.floor(minX), (int) Math.floor(minY), (int) Math.floor(minZ));
+        BlockVector3 dmax = BlockVector3.at((int) Math.ceil(maxX), (int) Math.ceil(maxY), (int) Math.ceil(maxZ));
+        long volume = (long) (dmax.x() - dmin.x() + 1) * (dmax.y() - dmin.y() + 1) * (dmax.z() - dmin.z() + 1);
+        if (volume > BAKE_MAX_VOLUME) {
+            throw new IllegalArgumentException("o clipboard ficaria grande demais depois de girar");
+        }
+
+        BlockVector3 amin = origin.add(dmin);
+        BlockVector3 amax = origin.add(dmax);
+        BlockArrayClipboard dst = new BlockArrayClipboard(new CuboidRegion(amin, amax));
+        dst.setOrigin(origin);
+        Transform inv = total.inverse();
+
+        for (int x = amin.x(); x <= amax.x(); x++) {
+            for (int y = amin.y(); y <= amax.y(); y++) {
+                for (int z = amin.z(); z <= amax.z(); z++) {
+                    Vector3 s = inv.apply(Vector3.at(x - origin.x(), y - origin.y(), z - origin.z()));
+                    BlockVector3 from = origin.add((int) Math.round(s.x()), (int) Math.round(s.y()),
+                            (int) Math.round(s.z()));
+                    if (!sr.contains(from)) continue;
+                    BaseBlock b = src.getFullBlock(from);
+                    if (b.getBlockType().getMaterial().isAir()) continue;
+                    dst.setBlock(BlockVector3.at(x, y, z), BlockTransformExtent.transform(b, total));
+                }
+            }
+        }
+        return new ClipboardHolder(dst);
+    }
+
+    /**
+     * Ouve os comandos do WorldEdit para (1) corrigir o //rotate com ângulos que não são
+     * múltiplos de 90° e (2) guardar a direção em que o jogador olhava quando o clipboard
+     * foi criado (usada pelo //brush sweep).
+     */
+    public static final class ClipboardEvents {
+        @Subscribe(priority = EventHandler.Priority.VERY_LATE)
+        public void onCommand(CommandEvent event) {
+            try {
+                handle(event);
+            } catch (Exception e) {
+                LOGGER.error("[Revolve] Erro ao processar comando do WorldEdit", e);
+            }
+        }
+
+        private void handle(CommandEvent event) {
+            if (!(event.getActor() instanceof Player player)) return;
+            MinecraftServer srv = serverRef;
+            if (srv == null) return;
+            ServerPlayer sp = srv.getPlayerList().getPlayer(player.getUniqueId());
+            if (sp == null) return;
+
+            LocalSession session = WorldEdit.getInstance().getSessionManager().get(player);
+            ClipboardHolder holder;
+            try {
+                holder = session.getClipboard();
+            } catch (EmptyClipboardException e) {
+                return;
+            }
+
+            String args = event.getArguments();
+            String cmd = args == null ? "" : args.trim().split("\\s+")[0];
+            if (cmd.equals("//rotate")) {
+                fixRotate(sp, session, holder);
+                return;
+            }
+
+            // Clipboard novo: guarda para onde o jogador olhava neste momento
+            if (!FACING.containsKey(holder)) {
+                FACING.put(holder, cardinal(sp.getYRot()));
+            }
+        }
+
+        private void fixRotate(ServerPlayer sp, LocalSession session, ClipboardHolder holder) {
+            Transform now = holder.getTransform();
+            if (isQuarterTurns(now)) {
+                return; // giros de 90° o WorldEdit já faz certo
+            }
+
+            Baked prev = BAKED.get(holder);
+            Clipboard source;
+            Transform total;
+            int sourceFacing;
+            if (prev != null) {
+                source = prev.source();
+                total = prev.total().combine(now);
+                sourceFacing = prev.sourceFacing();
+            } else {
+                source = holder.getClipboard();
+                total = now;
+                sourceFacing = FACING.getOrDefault(holder, cardinal(sp.getYRot()));
+            }
+
+            try {
+                ClipboardHolder baked = bake(source, total);
+                FACING.put(baked, rotateCardinal(sourceFacing, total));
+                BAKED.put(baked, new Baked(source, total, sourceFacing));
+                session.setClipboard(baked);
+                msg(sp, "Rotate", "Clipboard girado sem buracos. Pode colar com //paste.");
+            } catch (IllegalArgumentException | WorldEditException e) {
+                err(sp, "Rotate", "Não foi possível girar o clipboard: " + e.getMessage());
             }
         }
     }
@@ -1300,6 +1589,815 @@ public class ToolsMod implements ModInitializer {
                 err(sp, "Pad", ignored + " colunas foram ignoradas (terreno a mais de "
                         + PAD_REACH + " blocos de diferença do nível). Escolha um ponto mais central.");
             }
+        }
+    }
+
+    // =====================================================================
+    //  5) //brush sweep
+    // =====================================================================
+
+    private static final double SWEEP_STEP = 0.35;
+    private static final int SWEEP_MAX_VOXELS = 20_000;
+    private static final double SWEEP_MAX_LENGTH = 800;
+    private static final long SWEEP_MAX_WORK = 60_000_000L;
+    private static final int SWEEP_MAX_BLOCKS = 2_000_000;
+    private static final long SWEEP_DEBOUNCE_MS = 350;
+    private static final Map<UUID, SweepBrush> SWEEP_ACTIVE = new ConcurrentHashMap<>();
+    private static int sweepTicks;
+
+    private record V3(double x, double y, double z) {
+        V3 add(V3 o) {
+            return new V3(x + o.x, y + o.y, z + o.z);
+        }
+
+        V3 sub(V3 o) {
+            return new V3(x - o.x, y - o.y, z - o.z);
+        }
+
+        V3 mul(double k) {
+            return new V3(x * k, y * k, z * k);
+        }
+
+        double dot(V3 o) {
+            return x * o.x + y * o.y + z * o.z;
+        }
+
+        V3 cross(V3 o) {
+            return new V3(y * o.z - z * o.y, z * o.x - x * o.z, x * o.y - y * o.x);
+        }
+
+        double len() {
+            return Math.sqrt(dot(this));
+        }
+
+        V3 norm() {
+            double l = len();
+            return l < 1.0E-9 ? this : mul(1.0 / l);
+        }
+    }
+
+    private static double catmullAxis(double a, double b, double c, double d, double t) {
+        double t2 = t * t;
+        double t3 = t2 * t;
+        return 0.5 * ((2 * b) + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2
+                + (-a + 3 * b - 3 * c + d) * t3);
+    }
+
+    private static V3 catmull(V3 p0, V3 p1, V3 p2, V3 p3, double t) {
+        return new V3(catmullAxis(p0.x(), p1.x(), p2.x(), p3.x(), t),
+                catmullAxis(p0.y(), p1.y(), p2.y(), p3.y(), t),
+                catmullAxis(p0.z(), p1.z(), p2.z(), p3.z(), t));
+    }
+
+    /** Curva suave que passa por todos os pontos, com posição, tangente e quadro (direita/cima) em cada amostra. */
+    private static final class Curve {
+        final V3[] pos;
+        final V3[] tan;
+        final V3[] right;
+        final V3[] up;
+        final double length;
+
+        private Curve(V3[] pos, V3[] tan, V3[] right, V3[] up, double length) {
+            this.pos = pos;
+            this.tan = tan;
+            this.right = right;
+            this.up = up;
+            this.length = length;
+        }
+
+        static Curve build(List<V3> pts) {
+            int n = pts.size();
+            if (n < 2) return null;
+
+            List<V3> e = new ArrayList<>();
+            e.add(pts.get(0).mul(2).sub(pts.get(1)));
+            e.addAll(pts);
+            e.add(pts.get(n - 1).mul(2).sub(pts.get(n - 2)));
+
+            // 1) Curva densa (Catmull-Rom)
+            List<V3> dense = new ArrayList<>();
+            for (int i = 0; i < n - 1; i++) {
+                V3 p0 = e.get(i);
+                V3 p1 = e.get(i + 1);
+                V3 p2 = e.get(i + 2);
+                V3 p3 = e.get(i + 3);
+                int m = Math.max(8, (int) Math.ceil(p2.sub(p1).len() * 6));
+                for (int k = 0; k < m; k++) {
+                    dense.add(catmull(p0, p1, p2, p3, k / (double) m));
+                }
+            }
+            dense.add(pts.get(n - 1));
+
+            int dn = dense.size();
+            double[] cum = new double[dn];
+            for (int i = 1; i < dn; i++) {
+                cum[i] = cum[i - 1] + dense.get(i).sub(dense.get(i - 1)).len();
+            }
+            double total = cum[dn - 1];
+            if (total < 1.0E-6) return null;
+
+            // 2) Reamostra com espaçamento igual
+            int count = Math.max(2, (int) Math.ceil(total / SWEEP_STEP) + 1);
+            V3[] pos = new V3[count];
+            V3[] tan = new V3[count];
+            V3[] right = new V3[count];
+            V3[] up = new V3[count];
+
+            int k = 0;
+            V3 lastTan = new V3(0, 0, 1);
+            for (int j = 0; j < count; j++) {
+                double s = total * j / (count - 1);
+                while (k < dn - 2 && cum[k + 1] < s) k++;
+                double segLen = cum[k + 1] - cum[k];
+                double u = segLen < 1.0E-9 ? 0 : (s - cum[k]) / segLen;
+                V3 a = dense.get(k);
+                V3 b = dense.get(k + 1);
+                pos[j] = a.add(b.sub(a).mul(u));
+                V3 t = dense.get(Math.min(k + 2, dn - 1)).sub(dense.get(Math.max(k - 1, 0)));
+                if (t.len() < 1.0E-9) {
+                    t = lastTan;
+                }
+                tan[j] = t.norm();
+                lastTan = tan[j];
+            }
+
+            // 3) Quadros por transporte paralelo (o perfil não torce à toa)
+            V3 r = Math.abs(tan[0].y()) > 0.99
+                    ? new V3(1, 0, 0)
+                    : new V3(0, 1, 0).cross(tan[0]).norm();
+            for (int j = 0; j < count; j++) {
+                if (j > 0) {
+                    V3 rp = right[j - 1];
+                    V3 proj = rp.sub(tan[j].mul(rp.dot(tan[j])));
+                    if (proj.len() > 1.0E-6) {
+                        r = proj.norm();
+                    }
+                } else {
+                    V3 proj = r.sub(tan[0].mul(r.dot(tan[0])));
+                    if (proj.len() > 1.0E-6) {
+                        r = proj.norm();
+                    }
+                }
+                right[j] = r;
+                up[j] = tan[j].cross(r).norm();
+            }
+            return new Curve(pos, tan, right, up, total);
+        }
+    }
+
+    private record Voxel(int lx, int ly, int lz, BaseBlock block) {}
+
+    private void registerSweep(CommandDispatcher<CommandSourceStack> dispatcher) {
+        for (String name : List.of("brush", "br", "/brush", "/br")) {
+            dispatcher.register(Commands.literal(name)
+                    .then(Commands.literal("sweep")
+                            .executes(ctx -> sweep(ctx.getSource(), ""))
+                            .then(Commands.argument("args", StringArgumentType.greedyString())
+                                    .executes(ctx -> sweep(ctx.getSource(),
+                                            StringArgumentType.getString(ctx, "args"))))));
+        }
+        dispatcher.register(Commands.literal("sweep")
+                .executes(ctx -> sweepFinish(ctx.getSource()))
+                .then(Commands.literal("clear").executes(ctx -> sweepClear(ctx.getSource()))));
+    }
+
+    private int sweep(CommandSourceStack src, String rawArgs) throws CommandSyntaxException {
+        ServerPlayer sp = src.getPlayerOrException();
+        Player actor = FabricAdapter.get().fromNativePlayer(sp);
+        World world = FabricAdapter.get().fromNativeWorld(src.getLevel());
+
+        if (!actor.hasPermission("worldedit.brush.sphere")) {
+            return err(sp, "Sweep", "Você não tem permissão para usar brushes do WorldEdit.");
+        }
+
+        String[] t = rawArgs.trim().isEmpty() ? new String[0] : rawArgs.trim().split("\\s+");
+        int copies = -1;
+        boolean carve = false;
+        String maskInput = null;
+        int i = 0;
+        if (t.length > 0 && t[0].matches("-?\\d+")) {
+            copies = Integer.parseInt(t[0]);
+            i = 1;
+            if (copies != -1 && (copies < 1 || copies > 2000)) {
+                return err(sp, "Sweep", "O número de cópias deve ser -1 (contínuo) ou de 1 a 2000.");
+            }
+        }
+        for (; i < t.length; i++) {
+            switch (t[i]) {
+                case "-c" -> carve = true;
+                case "-m" -> {
+                    if (i + 1 >= t.length) {
+                        return err(sp, "Sweep", "Faltou a máscara depois de -m.");
+                    }
+                    maskInput = t[++i];
+                }
+                default -> {
+                    return err(sp, "Sweep", "Opção desconhecida: " + t[i] + " (use -c ou -m)");
+                }
+            }
+        }
+
+        LocalSession session = WorldEdit.getInstance().getSessionManager().get(actor);
+        ClipboardHolder holder;
+        try {
+            holder = session.getClipboard();
+        } catch (EmptyClipboardException e) {
+            return err(sp, "Sweep", "Seu clipboard está vazio. Faça //copy do perfil primeiro.");
+        }
+
+        Mask mask = null;
+        try {
+            if (maskInput != null) {
+                mask = parseMask(maskInput, actor, world, session);
+            }
+        } catch (InputParseException e) {
+            return err(sp, "Sweep", "Máscara inválida: " + e.getMessage());
+        }
+
+        // Perfil em coordenadas locais: lx = lado, ly = altura, lz = "para frente"
+        Clipboard clip = holder.getClipboard();
+        Region reg = clip.getRegion();
+        BlockVector3 origin = clip.getOrigin();
+        Transform tr = holder.getTransform();
+        int q0 = rotateCardinal(FACING.getOrDefault(holder, 0), tr);
+        double[] f = cardinalVector(q0);
+        int fx = (int) Math.round(f[0]);
+        int fz = (int) Math.round(f[1]);
+        int rx = fz;
+        int rz = -fx;
+
+        List<Voxel> voxels = new ArrayList<>();
+        for (BlockVector3 p : reg) {
+            BaseBlock b = clip.getFullBlock(p);
+            boolean air = b.getBlockType().getMaterial().isAir();
+            if (air && !carve) continue;
+            Vector3 d = tr.apply(Vector3.at(p.x() - origin.x(), p.y() - origin.y(), p.z() - origin.z()));
+            int dx = (int) Math.round(d.x());
+            int dy = (int) Math.round(d.y());
+            int dz = (int) Math.round(d.z());
+            voxels.add(new Voxel(dx * rx + dz * rz, dy, dx * fx + dz * fz,
+                    BlockTransformExtent.transform(b, tr)));
+            if (voxels.size() > SWEEP_MAX_VOXELS) {
+                return err(sp, "Sweep", "O perfil é grande demais (máximo " + SWEEP_MAX_VOXELS + " blocos).");
+            }
+        }
+        if (voxels.isEmpty()) {
+            return err(sp, "Sweep", "O perfil está vazio (só ar). Use -c para incluir o ar.");
+        }
+
+        SweepBrush brush = new SweepBrush(src.getServer(), sp.getUUID(), sp.getMainHandItem().getItem(),
+                copies, voxels, q0);
+        int ok = bindBrush(sp, actor, session, brush, mask, "Sweep",
+                "Brush sweep ligado ao item na sua mão: " + voxels.size() + " blocos de perfil, "
+                        + (copies == -1 ? "contínuo" : copies + " cópias"));
+        if (ok == 1) {
+            SWEEP_ACTIVE.put(sp.getUUID(), brush);
+            msg(sp, "Sweep", "Clique com o botão direito para marcar pontos. Clique de novo no último ponto (ou use /sweep) para finalizar.");
+        }
+        return ok;
+    }
+
+    private int sweepFinish(CommandSourceStack src) throws CommandSyntaxException {
+        ServerPlayer sp = src.getPlayerOrException();
+        SweepBrush brush = SWEEP_ACTIVE.get(sp.getUUID());
+        if (brush == null) {
+            return err(sp, "Sweep", "Nenhum brush sweep ativo. Use //brush sweep primeiro.");
+        }
+        Player actor = FabricAdapter.get().fromNativePlayer(sp);
+        LocalSession session = WorldEdit.getInstance().getSessionManager().get(actor);
+        try (EditSession es = session.createEditSession(actor)) {
+            try {
+                brush.finish(es, sp);
+            } finally {
+                session.remember(es);
+            }
+        } catch (MaxChangedBlocksException e) {
+            return err(sp, "Sweep", "Atingiu o limite de blocos do WorldEdit.");
+        }
+        return 1;
+    }
+
+    private int sweepClear(CommandSourceStack src) throws CommandSyntaxException {
+        ServerPlayer sp = src.getPlayerOrException();
+        SweepBrush brush = SWEEP_ACTIVE.get(sp.getUUID());
+        if (brush == null) {
+            return err(sp, "Sweep", "Nenhum brush sweep ativo.");
+        }
+        brush.clear();
+        msg(sp, "Sweep", "Pontos apagados.");
+        return 1;
+    }
+
+    /** Desenha, a cada meio segundo, os pontos marcados e a curva prevista. */
+    private void tickSweep(MinecraftServer server) {
+        if (SWEEP_ACTIVE.isEmpty()) return;
+        if (++sweepTicks % 8 != 0) return;
+        for (Iterator<Map.Entry<UUID, SweepBrush>> it = SWEEP_ACTIVE.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<UUID, SweepBrush> e = it.next();
+            SweepBrush b = e.getValue();
+            ServerPlayer sp = server.getPlayerList().getPlayer(e.getKey());
+            if (sp == null) {
+                it.remove();
+                continue;
+            }
+            if (sp.getMainHandItem().getItem() != b.boundItem) continue;
+            if (!b.stillBound(sp)) {
+                it.remove();
+                continue;
+            }
+            if (sp.level() instanceof ServerLevel level) {
+                b.drawPreview(level, sp);
+            }
+        }
+    }
+
+    private static final class SweepBrush implements Brush {
+        private final MinecraftServer server;
+        private final UUID playerId;
+        final Item boundItem;
+        private final int copies;
+        private final List<Voxel> voxels;
+        private final int facing0;
+        private final List<BlockVector3> clicked = new ArrayList<>();
+        private BlockVector3 lastBlock;
+        private long lastClick;
+        private volatile List<V3> dots = List.of();
+
+        SweepBrush(MinecraftServer server, UUID playerId, Item boundItem, int copies,
+                   List<Voxel> voxels, int facing0) {
+            this.server = server;
+            this.playerId = playerId;
+            this.boundItem = boundItem;
+            this.copies = copies;
+            this.voxels = voxels;
+            this.facing0 = facing0;
+        }
+
+        @Override
+        public void build(EditSession es, BlockVector3 position, Pattern pattern, double size)
+                throws MaxChangedBlocksException {
+            ServerPlayer sp = server.getPlayerList().getPlayer(playerId);
+            if (sp == null) return;
+
+            // Segurar o botão repete o clique sozinho; ignoramos cliques muito próximos
+            long now = System.currentTimeMillis();
+            boolean quick = now - lastClick < SWEEP_DEBOUNCE_MS;
+            lastClick = now;
+            if (quick) return;
+
+            if (lastBlock != null && lastBlock.equals(position)) {
+                finish(es, sp);
+                return;
+            }
+            clicked.add(position);
+            lastBlock = position;
+            refreshPreview();
+            msg(sp, "Sweep", "Ponto " + clicked.size()
+                    + " marcado. Clique de novo no mesmo ponto (ou use /sweep) para finalizar.");
+        }
+
+        void clear() {
+            clicked.clear();
+            lastBlock = null;
+            refreshPreview();
+        }
+
+        private List<V3> points() {
+            List<V3> out = new ArrayList<>();
+            for (BlockVector3 b : clicked) {
+                // o pivô do perfil fica no bloco logo acima do que foi clicado
+                out.add(new V3(b.x() + 0.5, b.y() + 1.5, b.z() + 0.5));
+            }
+            return out;
+        }
+
+        private void refreshPreview() {
+            List<V3> pts = points();
+            Curve c = pts.size() < 2 ? null : Curve.build(pts);
+            if (c == null) {
+                dots = List.of();
+                return;
+            }
+            int every = Math.max(1, (int) Math.round(1.0 / SWEEP_STEP));
+            List<V3> out = new ArrayList<>();
+            for (int i = 0; i < c.pos.length; i += every) {
+                out.add(c.pos[i]);
+            }
+            dots = out;
+        }
+
+        boolean stillBound(ServerPlayer sp) {
+            Player p = FabricAdapter.get().fromNativePlayer(sp);
+            LocalSession s = WorldEdit.getInstance().getSessionManager().get(p);
+            Tool t = s.getTool(p.getItemInHand(HandSide.MAIN_HAND).getType());
+            return t instanceof BrushTool bt && bt.getBrush() == this;
+        }
+
+        void drawPreview(ServerLevel level, ServerPlayer sp) {
+            double maxD2 = 40.0 * 40.0;
+            for (V3 c : points()) {
+                if (dist2(sp, c) <= maxD2) {
+                    level.sendParticles(ParticleTypes.HAPPY_VILLAGER, c.x(), c.y(), c.z(),
+                            4, 0.2, 0.2, 0.2, 0.0);
+                }
+            }
+            int budget = 220;
+            for (V3 d : dots) {
+                if (budget-- <= 0) break;
+                if (dist2(sp, d) <= maxD2) {
+                    level.sendParticles(ParticleTypes.END_ROD, d.x(), d.y(), d.z(), 1, 0.0, 0.0, 0.0, 0.0);
+                }
+            }
+        }
+
+        private static double dist2(ServerPlayer sp, V3 c) {
+            double dx = sp.getX() - c.x();
+            double dy = sp.getY() - c.y();
+            double dz = sp.getZ() - c.z();
+            return dx * dx + dy * dy + dz * dz;
+        }
+
+        private AffineTransform[] rotations() {
+            AffineTransform[] r = new AffineTransform[4];
+            double[] f0 = cardinalVector(facing0);
+            for (int q = 0; q < 4; q++) {
+                double[] target = cardinalVector(q);
+                for (int deg = 0; deg < 360; deg += 90) {
+                    AffineTransform t = new AffineTransform().rotateY(deg);
+                    Vector3 v = t.apply(Vector3.at(f0[0], 0, f0[1]));
+                    if (Math.abs(v.x() - target[0]) < 0.01 && Math.abs(v.z() - target[1]) < 0.01) {
+                        r[q] = t;
+                        break;
+                    }
+                }
+                if (r[q] == null) {
+                    r[q] = new AffineTransform();
+                }
+            }
+            return r;
+        }
+
+        void finish(EditSession es, ServerPlayer sp) throws MaxChangedBlocksException {
+            if (clicked.size() < 2) {
+                err(sp, "Sweep", "Marque pelo menos 2 pontos antes de finalizar.");
+                return;
+            }
+            Curve curve = Curve.build(points());
+            if (curve == null) {
+                err(sp, "Sweep", "Os pontos estão todos no mesmo lugar.");
+                return;
+            }
+            if (curve.length > SWEEP_MAX_LENGTH) {
+                err(sp, "Sweep", "Caminho comprido demais (máximo " + (int) SWEEP_MAX_LENGTH + " blocos).");
+                return;
+            }
+
+            int n = curve.pos.length;
+            boolean continuous = copies < 1;
+            int[] picks;
+            if (continuous) {
+                picks = new int[n];
+                for (int i = 0; i < n; i++) picks[i] = i;
+            } else {
+                picks = new int[copies];
+                for (int k = 0; k < copies; k++) {
+                    picks[k] = copies == 1 ? 0 : (int) Math.round(k * (n - 1.0) / (copies - 1));
+                }
+            }
+            int subs = continuous ? 4 : 8;
+            if ((long) picks.length * voxels.size() * subs > SWEEP_MAX_WORK) {
+                err(sp, "Sweep", "Trabalho demais: reduza o perfil ou o caminho.");
+                return;
+            }
+
+            AffineTransform[] rot = rotations();
+            BaseBlock[][] cache = new BaseBlock[voxels.size()][4];
+            Map<BlockVector3, BaseBlock> ops = new LinkedHashMap<>();
+            double[] offs = {-0.25, 0.25};
+            double[] zs = continuous ? new double[]{0.0} : offs;
+            int q = facing0;
+
+            for (int j : picks) {
+                V3 t = curve.tan[j];
+                V3 r = curve.right[j];
+                V3 u = curve.up[j];
+                V3 p = curve.pos[j];
+                if (t.x() * t.x() + t.z() * t.z() > 0.09) {
+                    q = cardinalFromVector(t.x(), t.z());
+                }
+                for (int vi = 0; vi < voxels.size(); vi++) {
+                    Voxel v = voxels.get(vi);
+                    BaseBlock b = cache[vi][q];
+                    if (b == null) {
+                        b = BlockTransformExtent.transform(v.block(), rot[q]);
+                        cache[vi][q] = b;
+                    }
+                    for (double sx : offs) {
+                        for (double sy : offs) {
+                            for (double sz : zs) {
+                                double lx = v.lx() + sx;
+                                double ly = v.ly() + sy;
+                                double lz = v.lz() + sz;
+                                double cx = p.x() + r.x() * lx + u.x() * ly + t.x() * lz;
+                                double cy = p.y() + r.y() * lx + u.y() * ly + t.y() * lz;
+                                double cz = p.z() + r.z() * lx + u.z() * ly + t.z() * lz;
+                                ops.put(BlockVector3.at((int) Math.floor(cx), (int) Math.floor(cy),
+                                        (int) Math.floor(cz)), b);
+                            }
+                        }
+                    }
+                }
+                if (ops.size() > SWEEP_MAX_BLOCKS) {
+                    err(sp, "Sweep", "Blocos demais. Reduza o perfil ou o caminho. Nada foi alterado.");
+                    return;
+                }
+            }
+
+            for (Map.Entry<BlockVector3, BaseBlock> e : ops.entrySet()) {
+                es.setBlock(e.getKey(), e.getValue());
+            }
+            msg(sp, "Sweep", "Sweep concluído: " + ops.size() + " blocos. Use //undo para desfazer.");
+            clear();
+        }
+    }
+
+    // =====================================================================
+    //  6) //brush fold (dobras de montanha)
+    // =====================================================================
+
+    private static final int FOLD_MAX_RADIUS = 64;
+    private static final int FOLD_SCAN_UP = 40;
+    private static final int FOLD_SCAN_DOWN = 100;
+
+    private void registerFold(CommandDispatcher<CommandSourceStack> dispatcher) {
+        for (String name : List.of("brush", "br", "/brush", "/br")) {
+            dispatcher.register(Commands.literal(name)
+                    .then(Commands.literal("fold")
+                            .executes(ctx -> foldUsage(ctx.getSource()))
+                            .then(Commands.argument("args", StringArgumentType.greedyString())
+                                    .executes(ctx -> fold(ctx.getSource(),
+                                            StringArgumentType.getString(ctx, "args"))))));
+        }
+    }
+
+    private int foldUsage(CommandSourceStack src) throws CommandSyntaxException {
+        ServerPlayer sp = src.getPlayerOrException();
+        msg(sp, "Fold", "Uso: //brush fold <raio> [intensidade] [dobras] [-s suavização] [-m máscara]");
+        msg(sp, "Fold", "Exemplo: //brush fold 30 5 8");
+        msg(sp, "Fold", "Clique no topo da montanha: nascem cristas e vales descendo em volta dele.");
+        msg(sp, "Fold", "Antes de criar as dobras, o brush alisa o terreno (o -s controla quanto).");
+        return 1;
+    }
+
+    private int fold(CommandSourceStack src, String rawArgs) throws CommandSyntaxException {
+        ServerPlayer sp = src.getPlayerOrException();
+        Player actor = FabricAdapter.get().fromNativePlayer(sp);
+        World world = FabricAdapter.get().fromNativeWorld(src.getLevel());
+
+        if (!actor.hasPermission("worldedit.brush.sphere")) {
+            return err(sp, "Fold", "Você não tem permissão para usar brushes do WorldEdit.");
+        }
+
+        String[] t = rawArgs.trim().split("\\s+");
+        List<Double> nums = new ArrayList<>();
+        int i = 0;
+        while (i < t.length && !t[i].startsWith("-") && nums.size() < 3) {
+            if (!isNumber(t[i])) {
+                return err(sp, "Fold", "Esperava um número, mas recebi: " + t[i]);
+            }
+            nums.add(Double.parseDouble(t[i]));
+            i++;
+        }
+        if (nums.isEmpty()) {
+            return foldUsage(src);
+        }
+        int radius = (int) Math.round(nums.get(0));
+        double intensity = nums.size() > 1 ? nums.get(1) : 4.0;
+        int folds = nums.size() > 2 ? (int) Math.round(nums.get(2)) : 8;
+        if (radius < 4 || radius > FOLD_MAX_RADIUS) {
+            return err(sp, "Fold", "O raio deve estar entre 4 e " + FOLD_MAX_RADIUS + ".");
+        }
+        if (intensity < 0.5 || intensity > 20) {
+            return err(sp, "Fold", "A intensidade deve estar entre 0.5 e 20.");
+        }
+        if (folds < 2 || folds > 40) {
+            return err(sp, "Fold", "O número de dobras deve estar entre 2 e 40.");
+        }
+
+        int smooth = 3;
+        String maskInput = null;
+        for (; i < t.length; i++) {
+            switch (t[i]) {
+                case "-s" -> {
+                    if (i + 1 >= t.length || !isNumber(t[i + 1])) {
+                        return err(sp, "Fold", "Faltou o número depois de -s.");
+                    }
+                    smooth = (int) Double.parseDouble(t[++i]);
+                    if (smooth < 0 || smooth > 8) {
+                        return err(sp, "Fold", "A suavização deve estar entre 0 e 8.");
+                    }
+                }
+                case "-m" -> {
+                    if (i + 1 >= t.length) {
+                        return err(sp, "Fold", "Faltou a máscara depois de -m.");
+                    }
+                    maskInput = t[++i];
+                }
+                default -> {
+                    return err(sp, "Fold", "Opção desconhecida: " + t[i] + " (use -s ou -m)");
+                }
+            }
+        }
+
+        LocalSession session = WorldEdit.getInstance().getSessionManager().get(actor);
+        Mask mask = null;
+        try {
+            if (maskInput != null) {
+                mask = parseMask(maskInput, actor, world, session);
+            }
+        } catch (InputParseException e) {
+            return err(sp, "Fold", "Máscara inválida: " + e.getMessage());
+        }
+
+        return bindBrush(sp, actor, session,
+                new FoldBrush(src.getServer(), sp.getUUID(), radius, intensity, folds, smooth,
+                        new Random().nextLong()),
+                mask, "Fold",
+                "Brush fold ligado ao item na sua mão: raio " + radius + ", intensidade "
+                        + trim(intensity) + ", " + folds + " dobras, suavização " + smooth);
+    }
+
+    /** Altura de uma coluna do chão: o primeiro bloco de chão de cima para baixo, ou MIN_VALUE. */
+    private static int groundHeight(EditSession es, int x, int z, int top, int bottom) {
+        for (int y = top; y >= bottom; y--) {
+            if (isGround(es.getBlock(BlockVector3.at(x, y, z)))) {
+                return y;
+            }
+        }
+        return Integer.MIN_VALUE;
+    }
+
+    /** Sobe ou desce uma coluna até a altura alvo, usando os blocos do próprio chão. */
+    private static void adjustColumn(EditSession es, List<Op> ops, int x, int z, int h, int target,
+                                     int top, BlockState dirt, BlockState air) {
+        BlockState surface = es.getBlock(BlockVector3.at(x, h, z));
+        BlockState body = isGrassLike(surface) ? dirt : surface;
+        if (target > h) {
+            for (int y = h + 1; y <= target; y++) {
+                ops.add(new Op(x, y, z, y == target ? surface : body));
+            }
+        } else if (target < h) {
+            for (int y = target + 1; y <= h; y++) {
+                ops.add(new Op(x, y, z, air));
+            }
+            if (isGrassLike(surface)) {
+                ops.add(new Op(x, target, z, surface));
+            }
+        }
+        for (int y = Math.max(target, h) + 1; y <= top; y++) {
+            if (!isAirAt(es, x, y, z)) {
+                ops.add(new Op(x, y, z, air));
+            }
+        }
+    }
+
+    private static final class FoldBrush implements Brush {
+        private final MinecraftServer server;
+        private final UUID playerId;
+        private final int radius;
+        private final double intensity;
+        private final int folds;
+        private final int smooth;
+        private final long seed;
+
+        FoldBrush(MinecraftServer server, UUID playerId, int radius, double intensity,
+                  int folds, int smooth, long seed) {
+            this.server = server;
+            this.playerId = playerId;
+            this.radius = radius;
+            this.intensity = intensity;
+            this.folds = folds;
+            this.smooth = smooth;
+            this.seed = seed;
+        }
+
+        @Override
+        public void build(EditSession es, BlockVector3 position, Pattern pattern, double size)
+                throws MaxChangedBlocksException {
+            ServerPlayer sp = server.getPlayerList().getPlayer(playerId);
+            if (sp == null) return;
+
+            int cx = position.x();
+            int cz = position.z();
+            int ext = radius + smooth;
+            int side = ext * 2 + 1;
+            int top = Math.min(position.y() + FOLD_SCAN_UP, es.getMaximumPoint().y());
+            int bottom = Math.max(position.y() - FOLD_SCAN_DOWN, es.getMinimumPoint().y());
+
+            // 1) Mapa de alturas do chão
+            int[][] h = new int[side][side];
+            for (int gx = 0; gx < side; gx++) {
+                for (int gz = 0; gz < side; gz++) {
+                    int hh = groundHeight(es, cx - ext + gx, cz - ext + gz, top, bottom);
+                    h[gx][gz] = hh >= top ? Integer.MIN_VALUE : hh;
+                }
+            }
+
+            BlockState dirt = BlockTypes.DIRT.getDefaultState();
+            BlockState air = BlockTypes.AIR.getDefaultState();
+            List<Op> ops = new ArrayList<>();
+
+            for (int gx = smooth; gx < side - smooth; gx++) {
+                for (int gz = smooth; gz < side - smooth; gz++) {
+                    int hc = h[gx][gz];
+                    if (hc == Integer.MIN_VALUE) continue;
+
+                    double dx = gx - ext;
+                    double dz = gz - ext;
+                    double r = Math.hypot(dx, dz);
+                    if (r > radius) continue;
+
+                    // 2) Altura suavizada (média da vizinhança)
+                    double sum = 0;
+                    int cnt = 0;
+                    for (int ax = gx - smooth; ax <= gx + smooth; ax++) {
+                        for (int az = gz - smooth; az <= gz + smooth; az++) {
+                            int v = h[ax][az];
+                            if (v != Integer.MIN_VALUE) {
+                                sum += v;
+                                cnt++;
+                            }
+                        }
+                    }
+                    double smoothed = cnt > 0 ? sum / cnt : hc;
+
+                    // 3) Dobras: cristas e vales que descem em volta do ponto clicado
+                    double theta = Math.atan2(dz, dx);
+                    double k = folds * 0.35;
+                    double a = Math.cos(theta) * k + r * 0.02;
+                    double b = Math.sin(theta) * k;
+                    double r1 = 1 - 2 * Math.abs(noise2(a, b));
+                    double r2 = 1 - 2 * Math.abs(noise2(a * 2.1 + 7.3, b * 2.1 + 3.1));
+                    double fold = 0.7 * r1 + 0.3 * r2;
+
+                    double w = smooth01(r / (0.2 * radius))
+                            * (1 - smooth01((r - 0.65 * radius) / (0.35 * radius)));
+                    double edge = 1 - smooth01((r - 0.75 * radius) / (0.25 * radius));
+
+                    double target = smoothed + intensity * fold * w;
+                    double blended = hc + (target - hc) * edge;
+                    int t = (int) Math.round(blended);
+                    t = Math.max(bottom, Math.min(top - 1, t));
+
+                    int x = cx - ext + gx;
+                    int z = cz - ext + gz;
+                    adjustColumn(es, ops, x, z, hc, t, top, dirt, air);
+
+                    if (ops.size() > TERRAIN_MAX_BLOCKS) {
+                        err(sp, "Fold", "Área grande demais para este terreno. Reduza o raio. Nada foi alterado.");
+                        return;
+                    }
+                }
+            }
+
+            if (ops.isEmpty()) {
+                msg(sp, "Fold", "Nada para alterar aqui. Clique no topo da montanha.");
+                return;
+            }
+            applyOps(es, ops);
+            msg(sp, "Fold", ops.size() + " blocos alterados.");
+        }
+
+        private static double smooth01(double v) {
+            double c = Math.max(0, Math.min(1, v));
+            return c * c * (3 - 2 * c);
+        }
+
+        // Ruído de valor 2D (resultado entre -1 e 1)
+
+        private double hash01(int x, int y) {
+            long h = seed * 0x9E3779B97F4A7C15L;
+            h ^= x * 0x632BE59BD9B4E019L;
+            h = (h ^ (h >>> 29)) * 0xBF58476D1CE4E5B9L;
+            h ^= y * 0xD6E8FEB86659FD93L;
+            h = (h ^ (h >>> 32)) * 0x94D049BB133111EBL;
+            return ((h >>> 11) & ((1L << 53) - 1)) / (double) (1L << 53);
+        }
+
+        private double noise2(double x, double y) {
+            int xi = (int) Math.floor(x);
+            int yi = (int) Math.floor(y);
+            double u = x - xi;
+            double v = y - yi;
+            u = u * u * u * (u * (u * 6 - 15) + 10);
+            v = v * v * v * (v * (v * 6 - 15) + 10);
+            double c00 = hash01(xi, yi);
+            double c10 = hash01(xi + 1, yi);
+            double c01 = hash01(xi, yi + 1);
+            double c11 = hash01(xi + 1, yi + 1);
+            double top = c00 + u * (c10 - c00);
+            double bot = c01 + u * (c11 - c01);
+            return (top + v * (bot - top)) * 2 - 1;
         }
     }
 
