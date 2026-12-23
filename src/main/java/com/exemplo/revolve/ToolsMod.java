@@ -76,8 +76,6 @@ import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
-import com.google.common.base.CharMatcher;
-import com.sk89q.util.StringUtil;
 import com.sk89q.worldedit.function.pattern.RandomPattern;
 import com.sk89q.worldedit.internal.registry.InputParser;
 import com.sk89q.worldedit.util.formatting.text.TextComponent;
@@ -2463,7 +2461,6 @@ public class ToolsMod implements ModInitializer {
             private static final String PREFIXO = "#perlin";
             private static final double ESCALA_PADRAO = 10.0;
             private static final long SEED_PADRAO = 0L;
-            private static final CharMatcher VIRGULA = CharMatcher.is(',');
 
             private PerlinPatternParser(WorldEdit worldEdit) {
                 super(worldEdit);
@@ -2496,7 +2493,7 @@ public class ToolsMod implements ModInitializer {
             private List<WeightedSelector.Entry<Pattern>> entradas(String lista, ParserContext context)
                     throws InputParseException {
                 List<WeightedSelector.Entry<Pattern>> result = new ArrayList<>();
-                for (String token : StringUtil.splitOutsideBrackets(lista, VIRGULA)) {
+                for (String token : separarPorVirgula(lista)) {
                     double peso = 1;
                     if (token.matches("[0-9]+(\\.[0-9]*)?%.*")) {
                         int i = token.indexOf('%');
@@ -2507,6 +2504,23 @@ public class ToolsMod implements ModInitializer {
                     result.add(new WeightedSelector.Entry<>(subPadrao(token, context), peso));
                 }
                 return result;
+            }
+
+            /** Separa por vírgula, ignorando as que estão dentro de [] ou {}. */
+            private static List<String> separarPorVirgula(String s) {
+                List<String> partes = new ArrayList<>();
+                int nivel = 0, inicio = 0;
+                for (int i = 0; i < s.length(); i++) {
+                    char c = s.charAt(i);
+                    if (c == '[' || c == '{') nivel++;
+                    else if (c == ']' || c == '}') nivel--;
+                    else if (c == ',' && nivel == 0) {
+                        partes.add(s.substring(inicio, i));
+                        inicio = i + 1;
+                    }
+                }
+                partes.add(s.substring(inicio));
+                return partes;
             }
 
             private Pattern subPadrao(String token, ParserContext context) throws InputParseException {
