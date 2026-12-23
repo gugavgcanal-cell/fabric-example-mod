@@ -76,6 +76,13 @@ import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
+import com.google.common.base.CharMatcher;
+import com.sk89q.util.StringUtil;
+import com.sk89q.worldedit.function.pattern.RandomPattern;
+import com.sk89q.worldedit.internal.registry.InputParser;
+import com.sk89q.worldedit.util.formatting.text.TextComponent;
+import java.util.Arrays;
+import java.util.stream.Stream;
 
 /**
  * Ferramentas inspiradas no Arceon, integradas ao WorldEdit:
@@ -95,6 +102,7 @@ public class ToolsMod implements ModInitializer {
 
     @Override
     public void onInitialize() {
+        PerlinPattern.register(); // #perlin
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
             registerTerragen(dispatcher);
             registerSpike(dispatcher);
@@ -2414,5 +2422,275 @@ public class ToolsMod implements ModInitializer {
         p.sendSystemMessage(Component.literal("[" + tag + "] ").withStyle(ChatFormatting.GREEN)
                 .append(Component.literal(text).withStyle(ChatFormatting.RED)));
         return 0;
+    }
+
+    // ===================== #perlin =====================
+
+    /** Padrão do WorldEdit que escolhe o sub-padrão pelo ruído Perlin na posição. */
+    private static final class PerlinPattern implements Pattern {
+
+        private final PerlinNoise3D noise;
+        private final double scale;
+        private final WeightedSelector<Pattern> selector;
+
+        public PerlinPattern(double scale, long seed, List<WeightedSelector.Entry<Pattern>> entries) {
+            if (!(scale > 0) || Double.isInfinite(scale)) {
+                throw new IllegalArgumentException("A escala precisa ser maior que zero");
+            }
+            this.scale = scale;
+            this.noise = new PerlinNoise3D(seed);
+            this.selector = new WeightedSelector<>(entries);
+        }
+
+        /** Chamar uma única vez no onInitialize do mod. */
+        public static void register() {
+            WorldEdit we = WorldEdit.getInstance();
+            we.getPatternFactory().register(new PerlinPatternParser(we));
+        }
+
+        @Override
+        public BaseBlock applyBlock(BlockVector3 p) {
+            double t = noise.uniform(p.x() / scale, p.y() / scale, p.z() / scale);
+            return selector.select(t).applyBlock(p);
+        }
+
+        /**
+         * Sintaxe: #perlin[escala][lista] ou #perlin[escala][lista][seed]
+         * Escala vazia ou omitida = 10. Sub-mistura aleatória: 30%[50%stone,50%cobblestone]
+         */
+        private static final class PerlinPatternParser extends InputParser<Pattern> {
+
+            private static final String PREFIXO = "#perlin";
+            private static final double ESCALA_PADRAO = 10.0;
+            private static final long SEED_PADRAO = 0L;
+            private static final CharMatcher VIRGULA = CharMatcher.is(',');
+
+            private PerlinPatternParser(WorldEdit worldEdit) {
+                super(worldEdit);
+            }
+
+            @Override
+            public Stream<String> getSuggestions(String input, ParserContext context) {
+                return PREFIXO.startsWith(input) && !input.isEmpty() ? Stream.of(PREFIXO + "[10][") : Stream.empty();
+            }
+
+            @Override
+            public Pattern parseFromInput(String input, ParserContext context) throws InputParseException {
+                if (!input.startsWith(PREFIXO + "[")) return null;
+
+                List<String> args = argumentos(input.substring(PREFIXO.length()));
+                if (args.size() > 3) throw erro("Use #perlin[escala][blocos] ou #perlin[escala][blocos][seed]");
+
+                double scale = ESCALA_PADRAO;
+                long seed = SEED_PADRAO;
+                String lista = args.get(args.size() == 1 ? 0 : 1);
+                try {
+                    if (args.size() > 1 && !args.get(0).isEmpty()) scale = Double.parseDouble(args.get(0));
+                    if (args.size() == 3) seed = Long.parseLong(args.get(2));
+                    return new PerlinPattern(scale, seed, entradas(lista, context));
+                } catch (IllegalArgumentException e) { // inclui NumberFormatException
+                    throw erro(e.getMessage());
+                }
+            }
+
+            private List<WeightedSelector.Entry<Pattern>> entradas(String lista, ParserContext context)
+                    throws InputParseException {
+                List<WeightedSelector.Entry<Pattern>> result = new ArrayList<>();
+                for (String token : StringUtil.splitOutsideBrackets(lista, VIRGULA)) {
+                    double peso = 1;
+                    if (token.matches("[0-9]+(\\.[0-9]*)?%.*")) {
+                        int i = token.indexOf('%');
+                        peso = Double.parseDouble(token.substring(0, i));
+                        token = token.substring(i + 1);
+                    }
+                    if (token.isEmpty()) throw erro("Falta um bloco na lista: " + lista);
+                    result.add(new WeightedSelector.Entry<>(subPadrao(token, context), peso));
+                }
+                return result;
+            }
+
+            private Pattern subPadrao(String token, ParserContext context) throws InputParseException {
+                if (token.startsWith("[") && token.endsWith("]")) {
+                    RandomPattern mistura = new RandomPattern();
+                    for (var e : entradas(token.substring(1, token.length() - 1), context)) {
+                        mistura.add(e.value(), e.weight());
+                    }
+                    return mistura;
+                }
+                return worldEdit.getPatternFactory().parseFromInput(token, context);
+            }
+
+            /** Separa "[a][b][c]" respeitando colchetes internos. */
+            private static List<String> argumentos(String s) throws InputParseException {
+                List<String> args = new ArrayList<>();
+                int nivel = 0, inicio = 0;
+                for (int i = 0; i < s.length(); i++) {
+                    char c = s.charAt(i);
+                    if (nivel == 0 && c != '[') throw erro("Era esperado '[' em: " + s);
+                    if (c == '[') {
+                        if (nivel++ == 0) inicio = i + 1;
+                    } else if (c == ']') {
+                        if (--nivel == 0) args.add(s.substring(inicio, i));
+                    }
+                }
+                if (nivel != 0 || args.isEmpty()) throw erro("Colchetes não fechados em: " + s);
+                return args;
+            }
+
+            private static InputParseException erro(String mensagem) {
+                return new InputParseException(TextComponent.of(mensagem));
+            }
+        }
+
+        /** Converte pesos em intervalos acumulados dentro de [0, 1]. */
+        private static final class WeightedSelector<T> {
+
+            public record Entry<T>(T value, double weight) {}
+
+            private final List<T> values = new ArrayList<>();
+            private final double[] limites;
+
+            public WeightedSelector(List<Entry<T>> entries) {
+                double total = 0;
+                for (Entry<T> e : entries) {
+                    if (!(e.weight() >= 0) || Double.isInfinite(e.weight())) {
+                        throw new IllegalArgumentException("Peso inválido: " + e.weight());
+                    }
+                    total += e.weight();
+                }
+                if (!(total > 0) || Double.isInfinite(total)) {
+                    throw new IllegalArgumentException("A soma dos pesos precisa ser maior que zero");
+                }
+                List<Double> acumulados = new ArrayList<>();
+                double soma = 0;
+                for (Entry<T> e : entries) {
+                    if (e.weight() == 0) continue;
+                    soma += e.weight();
+                    values.add(e.value());
+                    acumulados.add(soma / total);
+                }
+                limites = acumulados.stream().mapToDouble(Double::doubleValue).toArray();
+                limites[limites.length - 1] = 1.0; // protege contra erro de arredondamento
+            }
+
+            /** @param t valor em [0, 1] */
+            public T select(double t) {
+                int baixo = 0, alto = limites.length - 1;
+                while (baixo < alto) {
+                    int meio = (baixo + alto) >>> 1;
+                    if (t < limites[meio]) alto = meio;
+                    else baixo = meio + 1;
+                }
+                return values.get(baixo);
+            }
+        }
+
+        /** Perlin 3D ("improved noise", Ken Perlin 2002). Imutável e thread-safe. */
+        private static final class PerlinNoise3D {
+
+            private static final int QUANTIS = 1024;
+            private static final double[] TABELA = criarTabela();
+
+            private final int[] perm = new int[512];
+            // Deslocamento vindo da seed; evita que coordenadas inteiras caiam nos nós (onde o ruído é sempre 0)
+            private final double offX, offY, offZ;
+
+            public PerlinNoise3D(long seed) {
+                Random r = new Random(seed); // usado só para montar a permutação
+                for (int i = 0; i < 256; i++) perm[i] = i;
+                for (int i = 255; i > 0; i--) {
+                    int j = r.nextInt(i + 1);
+                    int t = perm[i];
+                    perm[i] = perm[j];
+                    perm[j] = t;
+                }
+                System.arraycopy(perm, 0, perm, 256, 256);
+                offX = r.nextDouble() * 256;
+                offY = r.nextDouble() * 256;
+                offZ = r.nextDouble() * 256;
+            }
+
+            /** Ruído bruto linearizado para [0, 1]. Os valores se concentram perto de 0.5. */
+            public double normalized(double x, double y, double z) {
+                double v = (noise(x + offX, y + offY, z + offZ) + 1.0) * 0.5;
+                return Math.max(0.0, Math.min(1.0, v));
+            }
+
+            /**
+             * Mesmo ruído, redistribuído para ficar aproximadamente uniforme em [0, 1].
+             * A função é crescente, então as manchas continuam contínuas e os pesos viram porcentagens reais.
+             */
+            public double uniform(double x, double y, double z) {
+                double v = normalized(x, y, z);
+                int i = Arrays.binarySearch(TABELA, v);
+                if (i >= 0) return (double) i / QUANTIS;
+                int alto = -i - 1;
+                if (alto == 0) return 0.0;
+                if (alto > QUANTIS) return 1.0;
+                double a = TABELA[alto - 1], b = TABELA[alto];
+                return (alto - 1 + (v - a) / (b - a)) / QUANTIS;
+            }
+
+            private double noise(double x, double y, double z) {
+                int fx = floor(x), fy = floor(y), fz = floor(z);
+                int X = fx & 255, Y = fy & 255, Z = fz & 255;
+                x -= fx;
+                y -= fy;
+                z -= fz;
+                double u = fade(x), v = fade(y), w = fade(z);
+
+                int a = perm[X] + Y, aa = perm[a] + Z, ab = perm[a + 1] + Z;
+                int b = perm[X + 1] + Y, ba = perm[b] + Z, bb = perm[b + 1] + Z;
+
+                return lerp(w,
+                        lerp(v,
+                                lerp(u, grad(perm[aa], x, y, z), grad(perm[ba], x - 1, y, z)),
+                                lerp(u, grad(perm[ab], x, y - 1, z), grad(perm[bb], x - 1, y - 1, z))),
+                        lerp(v,
+                                lerp(u, grad(perm[aa + 1], x, y, z - 1), grad(perm[ba + 1], x - 1, y, z - 1)),
+                                lerp(u, grad(perm[ab + 1], x, y - 1, z - 1), grad(perm[bb + 1], x - 1, y - 1, z - 1))));
+            }
+
+            /** Amostra o ruído uma vez para descobrir sua distribuição (quantis). */
+            private static double[] criarTabela() {
+                PerlinNoise3D n = new PerlinNoise3D(0L, true);
+                Random r = new Random(1234L);
+                double[] amostras = new double[200_000];
+                for (int i = 0; i < amostras.length; i++) {
+                    amostras[i] = n.normalized(r.nextDouble() * 256, r.nextDouble() * 256, r.nextDouble() * 256);
+                }
+                Arrays.sort(amostras);
+                double[] t = new double[QUANTIS + 1];
+                for (int i = 0; i <= QUANTIS; i++) {
+                    t[i] = amostras[(int) ((long) i * (amostras.length - 1) / QUANTIS)];
+                }
+                return t;
+            }
+
+            // Construtor usado só na criação da tabela (TABELA ainda não existe aqui)
+            private PerlinNoise3D(long seed, boolean interno) {
+                this(seed);
+            }
+
+            private static int floor(double v) {
+                int i = (int) v;
+                return v < i ? i - 1 : i;
+            }
+
+            private static double fade(double t) {
+                return t * t * t * (t * (t * 6 - 15) + 10);
+            }
+
+            private static double lerp(double t, double a, double b) {
+                return a + t * (b - a);
+            }
+
+            private static double grad(int hash, double x, double y, double z) {
+                int h = hash & 15;
+                double u = h < 8 ? x : y;
+                double v = h < 4 ? y : (h == 12 || h == 14 ? x : z);
+                return ((h & 1) == 0 ? u : -u) + ((h & 2) == 0 ? v : -v);
+            }
+        }
     }
 }
