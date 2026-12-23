@@ -2443,7 +2443,18 @@ public class ToolsMod implements ModInitializer {
         /** Chamar uma única vez no onInitialize do mod. */
         public static void register() {
             WorldEdit we = WorldEdit.getInstance();
-            we.getPatternFactory().register(new PerlinPatternParser(we));
+            PerlinPatternParser parser = new PerlinPatternParser(we);
+            // Precisa vir antes do leitor de listas do WorldEdit, que corta o texto nas vírgulas.
+            // register() só adiciona no fim, então inserimos no começo da lista por reflexão.
+            try {
+                Field campo = com.sk89q.worldedit.internal.registry.AbstractFactory.class.getDeclaredField("parsers");
+                campo.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                List<InputParser<Pattern>> parsers = (List<InputParser<Pattern>>) campo.get(we.getPatternFactory());
+                parsers.add(0, parser);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException("Não foi possível registrar o #perlin", e);
+            }
         }
 
         @Override
